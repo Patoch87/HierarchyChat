@@ -1,0 +1,1013 @@
+import React, { useState, useEffect } from "react";
+import "./App.css";
+import axios from "axios";
+import Login from "./Login";
+
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+const API = `${BACKEND_URL}/api`;
+
+function App() {
+  // États pour l'authentification
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [username, setUsername] = useState('');
+  const [authLoading, setAuthLoading] = useState(true);
+
+  // États pour les critères de recherche simplifiés
+  const [searchCriteria, setSearchCriteria] = useState({
+    company_name: "",
+    duns: "",
+    national_id: "",
+    address: "",
+    city: "",
+    country: ""
+  });
+  
+  const [searchResults, setSearchResults] = useState([]);
+  const [selectedCompany, setSelectedCompany] = useState(null);
+  const [cachedCompanies, setCachedCompanies] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [activeTab, setActiveTab] = useState("search");
+  const [hierarchyData, setHierarchyData] = useState(null);
+  const [loadingHierarchy, setLoadingHierarchy] = useState(false);
+
+  useEffect(() => {
+    checkAuthentication();
+    fetchCachedCompanies();
+  }, []);
+
+  // Vérifier l'authentification au chargement
+  const checkAuthentication = async () => {
+    const token = localStorage.getItem('auth_token');
+    const storedUsername = localStorage.getItem('username');
+    
+    if (token && storedUsername) {
+      try {
+        // Configurer axios avec le token
+        axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+        
+        // Vérifier si le token est toujours valide
+        await axios.get(`${API}/verify-token`);
+        
+        setIsAuthenticated(true);
+        setUsername(storedUsername);
+      } catch (error) {
+        // Token invalide, nettoyer le localStorage
+        localStorage.removeItem('auth_token');
+        localStorage.removeItem('username');
+        delete axios.defaults.headers.common['Authorization'];
+      }
+    }
+    
+    setAuthLoading(false);
+  };
+
+  // Fonction de connexion
+  const handleLogin = (token, username) => {
+    setIsAuthenticated(true);
+    setUsername(username);
+  };
+
+  // Fonction de déconnexion
+  const handleLogout = () => {
+    localStorage.removeItem('auth_token');
+    localStorage.removeItem('username');
+    delete axios.defaults.headers.common['Authorization'];
+    setIsAuthenticated(false);
+    setUsername('');
+    setSearchResults([]);
+    setSelectedCompany(null);
+  };
+
+  const fetchCachedCompanies = async () => {
+    try {
+      const response = await axios.get(`${API}/cached-companies`);
+      setCachedCompanies(response.data);
+    } catch (error) {
+      console.error("Error fetching cached companies:", error);
+    }
+  };
+
+  const handleInputChange = (field, value) => {
+    setSearchCriteria(prev => ({
+      ...prev,
+      [field]: value
+    }));
+  };
+
+  const handleUnifiedSearch = async () => {
+    // Vérifier qu'au moins un critère est rempli
+    const hasSearchCriteria = Object.values(searchCriteria).some(value => value && value.trim() !== "");
+    
+    if (!hasSearchCriteria) {
+      setError("Veuillez remplir au moins un critère de recherche");
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+    setSearchResults([]);
+    setSelectedCompany(null);
+
+    try {
+      // Filtrer les critères vides et convertir les valeurs numériques
+      const filteredCriteria = {};
+      Object.entries(searchCriteria).forEach(([key, value]) => {
+        if (value && value.toString().trim() !== "") {
+          // Pour les champs numériques, convertir en nombre
+          if (['employee_count_min', 'employee_count_max', 'year_started_min', 'year_started_max'].includes(key)) {
+            const numValue = parseInt(value, 10);
+            if (!isNaN(numValue)) {
+              filteredCriteria[key] = numValue;
+            }
+          } else {
+            filteredCriteria[key] = value.toString().trim();
+          }
+        }
+      });
+
+      const response = await axios.post(`${API}/unified-search`, filteredCriteria);
+      setSearchResults(response.data.results);
+      
+      if (response.data.results.length === 0) {
+        setError("Aucune entreprise trouvée avec ces critères");
+      } else {
+        fetchCachedCompanies(); // Refresh cached list
+      }
+    } catch (error) {
+      if (error.response?.status === 400) {
+        setError(error.response.data.detail);
+      } else if (error.response?.status === 422) {
+        // Gestion des erreurs de validation Pydantic
+        const validationErrors = error.response.data.detail;
+        if (Array.isArray(validationErrors)) {
+          const errorMessages = validationErrors.map(err => 
+            `${err.loc ? err.loc.join('.') : 'Champ'}: ${err.msg}`
+          ).join(', ');
+          setError("Erreurs de validation : " + errorMessages);
+        } else {
+          setError("Erreur de validation : " + validationErrors);
+        }
+      } else {
+        setError("Erreur lors de la recherche : " + (error.response?.data?.detail || error.message));
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchHierarchyData = async (duns) => {
+    if (!duns) return;
+    
+    setLoadingHierarchy(true);
+    try {
+      const response = await axios.get(`${API}/company-hierarchy/${duns}`);
+      setHierarchyData(response.data);
+    } catch (error) {
+      console.error("Error fetching hierarchy data:", error);
+      if (error.response?.status === 422) {
+        console.error("Validation error for hierarchy:", error.response.data.detail);
+      }
+      setHierarchyData(null);
+    } finally {
+      setLoadingHierarchy(false);
+    }
+  };
+
+  const handleSelectCompany = (company) => {
+    setSelectedCompany(company);
+    setHierarchyData(null); // Reset hierarchy data
+    
+    // Fetch hierarchy data if we have a DUNS
+    if (company.duns) {
+      fetchHierarchyData(company.duns);
+    }
+    
+    setSearchCriteria({
+      company_name: company.company_name || "",
+      duns: company.duns || "",
+      national_id: "",
+      address: company.address ? `${company.address.street || ""} ${company.address.city || ""}`.trim() : "",
+      city: company.address?.city || "",
+      country: company.address?.country || ""
+    });
+  };
+
+  const clearSearch = () => {
+    setSearchCriteria({
+      company_name: "",
+      duns: "",
+      national_id: "",
+      address: "",
+      city: "",
+      country: ""
+    });
+    setSearchResults([]);
+    setSelectedCompany(null);
+    setError("");
+  };
+
+  const formatAddress = (address) => {
+    if (!address) return "Non disponible";
+    const parts = [address.street, address.city, address.state, address.postal_code, address.country]
+      .filter(part => part && part.trim() !== "");
+    return parts.length > 0 ? parts.join(", ") : "Non disponible";
+  };
+
+  const formatCurrency = (value) => {
+    if (!value || value === "N/A") return "Non disponible";
+    return value;
+  };
+
+  const getRankingBadge = (rankingInfo) => {
+    if (!rankingInfo) return null;
+    
+    const { confidence_code, match_quality } = rankingInfo;
+    
+    let badgeColor = "bg-gray-100 text-gray-800";
+    let icon = "⭐";
+    
+    if (confidence_code >= 9) {
+      badgeColor = "bg-green-100 text-green-800";
+      icon = "🏆";
+    } else if (confidence_code >= 8) {
+      badgeColor = "bg-blue-100 text-blue-800"; 
+      icon = "⭐";
+    } else if (confidence_code >= 6) {
+      badgeColor = "bg-yellow-100 text-yellow-800";
+      icon = "⚡";
+    } else {
+      badgeColor = "bg-gray-100 text-gray-800";
+      icon = "📋";
+    }
+    
+    return (
+      <div className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${badgeColor} ml-2`}>
+        <span className="mr-1">{icon}</span>
+        Score: {confidence_code}/10
+      </div>
+    );
+  };
+
+  const getSearchCriteriaText = (criteria) => {
+    if (!criteria) return "";
+    const parts = [];
+    Object.entries(criteria).forEach(([key, value]) => {
+      if (value) {
+        const labels = {
+          company_name: "Nom",
+          duns: "DUNS",
+          legal_name: "Nom légal",
+          trade_name: "Nom commercial",
+          address: "Adresse",
+          street_address: "Rue",
+          city: "Ville",
+          state: "État/Région",
+          postal_code: "Code postal",
+          country: "Pays",
+          national_id: "ID National",
+          phone: "Téléphone",
+          website: "Site web",
+          email: "Email",
+          industry: "Secteur",
+          business_type: "Type d'entreprise",
+          employee_count_min: "Employés min",
+          employee_count_max: "Employés max",
+          year_started_min: "Année min",
+          year_started_max: "Année max",
+          operating_status: "Statut",
+          stock_exchange: "Bourse"
+        };
+        parts.push(`${labels[key] || key}: ${value}`);
+      }
+    });
+    return parts.slice(0, 3).join(", ") + (parts.length > 3 ? "..." : "");
+  };
+
+  // Si en cours de vérification d'authentification
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
+          <p className="mt-4 text-gray-600">Vérification de l'authentification...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Si non authentifié, afficher la page de login
+  if (!isAuthenticated) {
+    return <Login onLogin={handleLogin} />;
+  }
+
+  // Si authentifié, afficher l'application principale
+  return (
+    <div className="min-h-screen bg-gray-50">
+      {/* Header avec informations utilisateur et logout */}
+      <header className="bg-white shadow-sm border-b border-gray-200">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between items-center h-16">
+            <div className="flex items-center">
+              <h1 className="text-xl font-semibold text-gray-900">
+                D&B Business Partner Search
+              </h1>
+            </div>
+            <div className="flex items-center space-x-4">
+              <div className="flex items-center text-sm text-gray-700">
+                <svg className="h-4 w-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                </svg>
+                Connecté en tant que: <span className="font-medium ml-1">{username}</span>
+              </div>
+              <button
+                onClick={handleLogout}
+                className="inline-flex items-center px-3 py-2 border border-transparent text-sm leading-4 font-medium rounded-md text-white bg-red-600 hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500"
+              >
+                <svg className="h-4 w-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                </svg>
+                Déconnexion
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* Contenu principal de l'application */}
+      <main className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+        <div className="bg-white shadow-sm">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="flex justify-between items-center py-6">
+              <div className="flex items-center">
+                <div className="flex-shrink-0">
+                  <h1 className="text-2xl font-bold text-gray-900">
+                    Recherche Business Partners D&B
+                  </h1>
+                </div>
+              </div>
+              <div className="text-sm text-gray-500">
+                Recherche unifiée - Powered by D&B Direct Plus API
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        {/* Navigation Tabs */}
+        <div className="flex space-x-1 bg-gray-100 p-1 rounded-lg mb-8">
+          <button
+            onClick={() => setActiveTab("search")}
+            className={`flex-1 py-2 px-4 rounded-md text-sm font-medium transition-colors ${
+              activeTab === "search"
+                ? "bg-white text-blue-700 shadow"
+                : "text-gray-500 hover:text-gray-700"
+            }`}
+          >
+            Recherche Unifiée
+          </button>
+          <button
+            onClick={() => setActiveTab("cached")}
+            className={`flex-1 py-2 px-4 rounded-md text-sm font-medium transition-colors ${
+              activeTab === "cached"
+                ? "bg-white text-blue-700 shadow"
+                : "text-gray-500 hover:text-gray-700"
+            }`}
+          >
+            Historique ({cachedCompanies.length})
+          </button>
+        </div>
+
+        {/* Simplified Search Form */}
+        {activeTab === "search" && (
+          <div className="bg-white rounded-lg shadow p-6 mb-8">
+            <div className="flex justify-between items-center mb-6">
+              <h2 className="text-lg font-medium text-gray-900">
+                Recherche Business Partners
+              </h2>
+              <button
+                onClick={clearSearch}
+                className="px-4 py-2 text-sm text-gray-600 hover:text-gray-800 border border-gray-300 rounded-md hover:bg-gray-50 transition-colors"
+              >
+                Effacer
+              </button>
+            </div>
+            
+            {/* Main Search Fields */}
+            <div className="mb-8">
+              <h3 className="text-md font-medium text-gray-800 mb-4">🔍 Critères de recherche</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Nom de l'entreprise
+                  </label>
+                  <input
+                    type="text"
+                    value={searchCriteria.company_name}
+                    onChange={(e) => handleInputChange("company_name", e.target.value)}
+                    placeholder="Ex: Apple, Microsoft..."
+                    className="w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Numéro DUNS
+                  </label>
+                  <input
+                    type="text"
+                    value={searchCriteria.duns}
+                    onChange={(e) => handleInputChange("duns", e.target.value)}
+                    placeholder="9 chiffres (ex: 804735132)"
+                    className="w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                    maxLength="10"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Identifiant National
+                  </label>
+                  <input
+                    type="text"
+                    value={searchCriteria.national_id}
+                    onChange={(e) => handleInputChange("national_id", e.target.value)}
+                    placeholder="SIRET, EIN, etc..."
+                    className="w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Adresse
+                  </label>
+                  <input
+                    type="text"
+                    value={searchCriteria.address}
+                    onChange={(e) => handleInputChange("address", e.target.value)}
+                    placeholder="Ex: Av. Rodrigo Chavez, One Apple Park Way..."
+                    className="w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Ville
+                  </label>
+                  <input
+                    type="text"
+                    value={searchCriteria.city}
+                    onChange={(e) => handleInputChange("city", e.target.value)}
+                    placeholder="Ex: Paris, New York, Quito..."
+                    className="w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Pays
+                  </label>
+                  <input
+                    type="text"
+                    value={searchCriteria.country}
+                    onChange={(e) => handleInputChange("country", e.target.value)}
+                    placeholder="Ex: France, Ecuador, United States..."
+                    className="w-full px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                  />
+                </div>
+              </div>
+              
+              {/* Search Help */}
+              <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-md">
+                <h4 className="text-sm font-medium text-blue-800 mb-2">💡 Combinaisons de recherche recommandées :</h4>
+                <div className="text-xs text-blue-700 space-y-1">
+                  <p>• <strong>DUNS</strong> (recherche la plus précise)</p>
+                  <p>• <strong>Identifiant National</strong> (SIRET, EIN, etc.)</p>
+                  <p>• <strong>Nom + Pays + Adresse</strong> (recommandé pour entreprises internationales)</p>
+                  <p>• <strong>Nom + Pays + Adresse + Ville</strong> (recherche complète)</p>
+                </div>
+              </div>
+            </div>
+            
+            <div className="flex justify-center">
+              <button
+                onClick={handleUnifiedSearch}
+                disabled={loading}
+                className="px-8 py-3 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-medium"
+              >
+                {loading ? "Recherche en cours..." : "Lancer la recherche"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Error Display */}
+        {error && (
+          <div className="bg-red-50 border border-red-200 rounded-md p-4 mb-8">
+            <div className="flex">
+              <div className="ml-3">
+                <h3 className="text-sm font-medium text-red-800">
+                  Erreur
+                </h3>
+                <div className="mt-2 text-sm text-red-700">
+                  {error}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Search Results */}
+        {activeTab === "search" && searchResults.length > 0 && (
+          <div className="bg-white rounded-lg shadow mb-8">
+            <div className="px-6 py-4 border-b border-gray-200">
+              <h3 className="text-lg font-medium text-gray-900">
+                Résultats de recherche ({searchResults.length})
+              </h3>
+            </div>
+            <div className="divide-y divide-gray-200">
+              {searchResults.map((result, index) => (
+                <div key={index} className="px-6 py-4 hover:bg-gray-50 cursor-pointer"
+                     onClick={() => handleSelectCompany(result)}>
+                  <div className="flex justify-between items-start">
+                    <div className="flex-1">
+                      <h4 className="text-sm font-medium text-gray-900 flex items-center">
+                        {result.company_name}
+                        {result.ranking_info && getRankingBadge(result.ranking_info)}
+                      </h4>
+                      {result.legal_name && result.legal_name !== result.company_name && (
+                        <p className="text-sm text-gray-500 mt-1">
+                          Nom légal: {result.legal_name}
+                        </p>
+                      )}
+                      <p className="text-sm text-gray-500 mt-1">
+                        DUNS: {result.duns}
+                      </p>
+                      <p className="text-sm text-gray-500">
+                        {result.address && result.address.city && result.address.country ? 
+                          `${result.address.city}, ${result.address.country}` : 
+                          "Localisation non disponible"}
+                      </p>
+                      {result.registration_numbers && result.registration_numbers.length > 0 && (
+                        <div className="mt-2">
+                          <p className="text-xs text-gray-600">
+                            <span className="font-medium">Enregistrements:</span>
+                            {result.registration_numbers.slice(0, 2).map((reg, idx) => (
+                              <span key={idx} className="ml-1">
+                                {reg.type.replace(/\s*\([^)]*\)/, '')} {reg.number}
+                                {idx < Math.min(result.registration_numbers.length, 2) - 1 && ', '}
+                              </span>
+                            ))}
+                            {result.registration_numbers.length > 2 && (
+                              <span className="ml-1 text-blue-600">
+                                +{result.registration_numbers.length - 2} autres
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                      )}
+                      {result.search_criteria && (
+                        <p className="text-xs text-blue-600 mt-1">
+                          Trouvé par: {getSearchCriteriaText(result.search_criteria)}
+                        </p>
+                      )}
+                    </div>
+                    <button className="ml-4 px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-xs hover:bg-blue-200 transition-colors">
+                      Voir détails
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Selected Company Details - D&B Style */}
+        {selectedCompany && (
+          <div className="bg-white rounded-lg shadow mb-8">
+            <div className="px-6 py-4 border-b border-gray-200 bg-blue-600 text-white">
+              <h3 className="text-xl font-semibold flex items-center">
+                {selectedCompany.company_name}
+                {selectedCompany.ranking_info && (
+                  <span className="ml-4 px-3 py-1 bg-white bg-opacity-20 rounded-full text-sm">
+                    Score: {selectedCompany.ranking_info.confidence_code}/10
+                  </span>
+                )}
+              </h3>
+              {selectedCompany.legal_name && selectedCompany.legal_name !== selectedCompany.company_name && (
+                <p className="text-blue-100 mt-1">
+                  Nom légal: {selectedCompany.legal_name}
+                </p>
+              )}
+            </div>
+            
+            <div className="px-6 py-6">
+              {/* Section Identification - D&B Style */}
+              <div className="mb-8">
+                <div className="bg-blue-500 text-white px-4 py-2 rounded-t-md">
+                  <h4 className="font-semibold">🆔 Identification</h4>
+                </div>
+                <div className="border border-blue-500 border-t-0 rounded-b-md p-4 bg-blue-50">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    {/* Colonne gauche */}
+                    <div>
+                      <div className="mb-4">
+                        <h5 className="font-medium text-gray-900 mb-2">Adresse physique</h5>
+                        <div className="text-sm text-gray-700">
+                          <p className="font-medium">{selectedCompany.company_name}</p>
+                          {selectedCompany.address && (
+                            <>
+                              {selectedCompany.address.street && <p>{selectedCompany.address.street}</p>}
+                              <p>
+                                {selectedCompany.address.postal_code && `${selectedCompany.address.postal_code} `}
+                                {selectedCompany.address.city}
+                                {selectedCompany.address.state && `, ${selectedCompany.address.state}`}
+                              </p>
+                              {selectedCompany.address.country && <p className="font-medium">{selectedCompany.address.country}</p>}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      
+                      {selectedCompany.address && selectedCompany.address.country && (
+                        <div className="mb-4">
+                          <h5 className="font-medium text-gray-900 mb-2">Continent</h5>
+                          <p className="text-sm text-blue-600 underline cursor-pointer">
+                            {selectedCompany.address.country.includes('United States') ? 'Amérique du Nord' :
+                             selectedCompany.address.country.includes('France') ? 'Europe' :
+                             selectedCompany.address.country.includes('Sweden') ? 'Europe' :
+                             selectedCompany.address.country.includes('India') ? 'Asie' : 'Non spécifié'}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                    
+                    {/* Colonne droite */}
+                    <div>
+                      <div className="mb-4">
+                        <h5 className="font-medium text-gray-900 mb-2">Numéro D-U-N-S®</h5>
+                        <p className="text-sm font-medium text-blue-600">{selectedCompany.duns}</p>
+                      </div>
+                      
+                      {selectedCompany.phone && (
+                        <div className="mb-4">
+                          <h5 className="font-medium text-gray-900 mb-2">Indicateur Téléphonique International</h5>
+                          <div className="text-sm">
+                            <p><span className="font-medium">Téléphone:</span> {selectedCompany.phone}</p>
+                          </div>
+                        </div>
+                      )}
+                      
+                      {selectedCompany.business_type && (
+                        <div className="mb-4">
+                          <h5 className="font-medium text-gray-900 mb-2">Forme juridique</h5>
+                          <p className="text-sm">{selectedCompany.business_type}</p>
+                        </div>
+                      )}
+                      
+                      {/* Identifiants nationaux */}
+                      {((selectedCompany.registration_numbers && selectedCompany.registration_numbers.length > 0) || 
+                        (selectedCompany.search_criteria && selectedCompany.search_criteria.national_id)) && (
+                        <div className="mb-4">
+                          <h5 className="font-medium text-gray-900 mb-2">🆔 Identifiants nationaux</h5>
+                          <div className="space-y-2">
+                            {/* Numéros d'enregistrement officiels */}
+                            {selectedCompany.registration_numbers && selectedCompany.registration_numbers.length > 0 ? (
+                              selectedCompany.registration_numbers.map((reg, index) => (
+                                <div key={index} className="bg-gray-50 p-3 rounded-md border">
+                                  <div className="flex flex-col space-y-1">
+                                    <div className="flex items-center">
+                                      <span className="font-mono text-blue-700 font-medium">{reg.number}</span>
+                                      {reg.is_preferred && (
+                                        <span className="ml-2 px-1.5 py-0.5 bg-green-100 text-green-800 text-xs rounded-full">Principal</span>
+                                      )}
+                                    </div>
+                                    <div className="text-xs text-gray-600">
+                                      <span className="font-medium">Type:</span> {reg.type}
+                                      {reg.class && <span className="ml-2"><span className="font-medium">Classe:</span> {reg.class}</span>}
+                                      {reg.location && <span className="ml-2"><span className="font-medium">Lieu:</span> {reg.location}</span>}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))
+                            ) : (
+                              /* Identifiant national du critère de recherche */
+                              selectedCompany.search_criteria && selectedCompany.search_criteria.national_id && (
+                                <div className="bg-yellow-50 p-3 rounded-md border border-yellow-200">
+                                  <div className="flex flex-col space-y-1">
+                                    <div className="flex items-center">
+                                      <span className="font-mono text-orange-700 font-medium">{selectedCompany.search_criteria.national_id}</span>
+                                      <span className="ml-2 px-1.5 py-0.5 bg-yellow-100 text-yellow-800 text-xs rounded-full">Critère de recherche</span>
+                                    </div>
+                                    <div className="text-xs text-gray-600">
+                                      <span className="font-medium">Source:</span> Critère de recherche utilisé
+                                    </div>
+                                  </div>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  
+                  {/* Ligne séparée pour les adresses */}
+                  <div className="border-t pt-4 mt-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      <div>
+                        <h5 className="font-medium text-gray-900 mb-2">Adresse légale</h5>
+                        <p className="text-sm text-gray-600">
+                          {selectedCompany.address ? "Identique à l'adresse physique" : "Non disponible"}
+                        </p>
+                      </div>
+                      <div>
+                        <h5 className="font-medium text-gray-900 mb-2">Adresse postale</h5>
+                        <p className="text-sm text-gray-600">Non spécifiée</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section Indicateurs Marketing - D&B Style */}
+              <div className="mb-8">
+                <div className="bg-blue-500 text-white px-4 py-2 rounded-t-md">
+                  <h4 className="font-semibold">📊 Indicateurs</h4>
+                </div>
+                <div className="border border-blue-500 border-t-0 rounded-b-md p-4 bg-blue-50">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+                    <div>
+                      <p><span className="font-medium">Indicateur de marketabilité:</span> 
+                        <span className="ml-2">{selectedCompany.status === "Active" ? "Yes" : "No"}</span>
+                      </p>
+                    </div>
+                    <div>
+                      <p><span className="font-medium">Active/Inactive:</span> 
+                        <span className="ml-2 text-green-600 font-medium">{selectedCompany.status || "Active"}</span>
+                      </p>
+                    </div>
+                    <div>
+                      <p><span className="font-medium">N'habite pas à l'adresse indiquée:</span> 
+                        <span className="ml-2">No</span>
+                      </p>
+                    </div>
+                    <div>
+                      <p><span className="font-medium">Se retirer de la liste de diffusion de marketing direct:</span> 
+                        <span className="ml-2">No</span>
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section Chiffres clés et activité - D&B Style */}
+              {(selectedCompany.industry || selectedCompany.employee_count || selectedCompany.annual_revenue) && (
+                <div className="mb-8">
+                  <div className="bg-blue-500 text-white px-4 py-2 rounded-t-md">
+                    <h4 className="font-semibold">📈 Chiffres clés et activité</h4>
+                  </div>
+                  <div className="border border-blue-500 border-t-0 rounded-b-md p-4 bg-blue-50">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+                      {selectedCompany.employee_count && (
+                        <div>
+                          <p><span className="font-medium">Effectif site:</span> 
+                            <span className="ml-2">{selectedCompany.employee_count.toLocaleString()}</span>
+                          </p>
+                        </div>
+                      )}
+                      {selectedCompany.industry && (
+                        <div>
+                          <p><span className="font-medium">Siège/établissement:</span> 
+                            <span className="ml-2">Siège</span>
+                          </p>
+                        </div>
+                      )}
+                      {selectedCompany.industry && (
+                        <div className="md:col-span-2">
+                          <p><span className="font-medium">Secteur d'activité:</span> 
+                            <span className="ml-2">{selectedCompany.industry}</span>
+                          </p>
+                        </div>
+                      )}
+                      {selectedCompany.annual_revenue && (
+                        <div className="md:col-span-2">
+                          <p><span className="font-medium">Chiffre d'affaires:</span> 
+                            <span className="ml-2">{formatCurrency(selectedCompany.annual_revenue)}</span>
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Section Hiérarchie Corporative - D&B Style */}
+              {(hierarchyData?.hierarchy || loadingHierarchy || selectedCompany?.corporate_hierarchy) && (
+                <div className="mb-8">
+                  <div className="bg-blue-500 text-white px-4 py-2 rounded-t-md">
+                    <h4 className="font-semibold">🏢 Hiérarchie Corporative</h4>
+                  </div>
+                  <div className="border border-blue-500 border-t-0 rounded-b-md p-4 bg-blue-50">
+                    {loadingHierarchy ? (
+                      <div className="text-center py-4">
+                        <div className="inline-block animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
+                        <p className="mt-2 text-sm text-gray-600">Chargement des données de hiérarchie...</p>
+                      </div>
+                    ) : (hierarchyData?.hierarchy || selectedCompany?.corporate_hierarchy) ? (
+                      <div className="space-y-6">
+                        {/* Utiliser les données de hiérarchie appropriées */}
+                        {(() => {
+                          const hierarchy = hierarchyData?.hierarchy || selectedCompany?.corporate_hierarchy;
+                          return (
+                            <>
+                              {/* Global Ultimate */}
+                              {hierarchy.globalUltimate && (
+                                <div>
+                                  <h5 className="font-medium text-gray-900 mb-2">🌍 Société Mère Mondiale (Global Ultimate)</h5>
+                                  <div className="bg-green-50 border border-green-200 rounded-md p-3">
+                                    <p className="font-medium text-green-800">{hierarchy.globalUltimate.primaryName}</p>
+                                    <p className="text-sm text-green-600">DUNS: {hierarchy.globalUltimate.duns}</p>
+                                    {hierarchy.globalUltimate.isStandalone !== undefined && (
+                                      <p className="text-xs text-green-600">
+                                        {hierarchy.globalUltimate.isStandalone ? "Entité autonome" : "Partie d'un groupe"}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Domestic Ultimate */}
+                              {hierarchy.domesticUltimate && hierarchy.domesticUltimate.duns !== hierarchy.globalUltimate?.duns && (
+                                <div>
+                                  <h5 className="font-medium text-gray-900 mb-2">🏠 Société Mère Nationale (Domestic Ultimate)</h5>
+                                  <div className="bg-blue-50 border border-blue-200 rounded-md p-3">
+                                    <p className="font-medium text-blue-800">{hierarchy.domesticUltimate.primaryName}</p>
+                                    <p className="text-sm text-blue-600">DUNS: {hierarchy.domesticUltimate.duns}</p>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Parent Direct */}
+                              {hierarchy.parent && (
+                                <div>
+                                  <h5 className="font-medium text-gray-900 mb-2">⬆️ Société Mère Directe</h5>
+                                  <div className="bg-orange-50 border border-orange-200 rounded-md p-3">
+                                    <p className="font-medium text-orange-800">{hierarchy.parent.primaryName}</p>
+                                    <p className="text-sm text-orange-600">DUNS: {hierarchy.parent.duns}</p>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Subsidiaries */}
+                              {hierarchy.subsidiaries && hierarchy.subsidiaries.length > 0 && (
+                                <div>
+                                  <h5 className="font-medium text-gray-900 mb-2">⬇️ Filiales ({hierarchy.subsidiaries.length})</h5>
+                                  <div className="space-y-2 max-h-48 overflow-y-auto">
+                                    {hierarchy.subsidiaries.map((subsidiary, index) => (
+                                      <div key={index} className="bg-purple-50 border border-purple-200 rounded-md p-3">
+                                        <p className="font-medium text-purple-800">{subsidiary.primaryName}</p>
+                                        <p className="text-sm text-purple-600">DUNS: {subsidiary.duns}</p>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Family Tree Members */}
+                              {hierarchy.familyTreeMembers && hierarchy.familyTreeMembers.length > 0 && (
+                                <div>
+                                  <h5 className="font-medium text-gray-900 mb-2">🌳 Arbre Familial ({hierarchy.familyTreeMembersCount || hierarchy.familyTreeMembers.length})</h5>
+                                  <div className="space-y-2 max-h-64 overflow-y-auto">
+                                    {hierarchy.familyTreeMembers.map((member, index) => (
+                                      <div key={index} className="bg-gray-50 border border-gray-200 rounded-md p-3">
+                                        <div className="flex justify-between items-start">
+                                          <div className="flex-1">
+                                            <p className="font-medium text-gray-800">{member.primaryName}</p>
+                                            <p className="text-sm text-gray-600">DUNS: {member.duns}</p>
+                                            {member.relationshipDescription && (
+                                              <p className="text-xs text-blue-600 mt-1">
+                                                Relation: {member.relationshipDescription}
+                                              </p>
+                                            )}
+                                          </div>
+                                          {member.hierarchyLevel !== undefined && (
+                                            <span className="px-2 py-1 bg-blue-100 text-blue-800 text-xs rounded-full">
+                                              Niveau {member.hierarchyLevel}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Hierarchy Level */}
+                              {hierarchy.hierarchyLevel !== undefined && (
+                                <div>
+                                  <h5 className="font-medium text-gray-900 mb-2">📊 Niveau Hiérarchique</h5>
+                                  <div className="bg-gray-50 border border-gray-200 rounded-md p-3">
+                                    <p className="text-sm">
+                                      <span className="font-medium">Niveau:</span> {hierarchy.hierarchyLevel}
+                                      <span className="ml-2 text-gray-600">
+                                        {hierarchy.hierarchyLevel === 0 && "(Société mère)"}
+                                        {hierarchy.hierarchyLevel === 1 && "(Filiale directe)"}
+                                        {hierarchy.hierarchyLevel > 1 && "(Filiale de niveau " + hierarchy.hierarchyLevel + ")"}
+                                      </span>
+                                    </p>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Data Source */}
+                              <div className="text-xs text-gray-500 text-center pt-4 border-t border-gray-200">
+                                Source: {hierarchyData?.data_source || "D&B Hierarchy API (from search results)"}
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      <div className="text-center py-4">
+                        <p className="text-sm text-gray-600">Aucune information de hiérarchie disponible</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+              
+              {/* Informations complémentaires */}
+              {selectedCompany.website && (
+                <div className="mb-6">
+                  <p className="text-sm">
+                    <span className="font-medium">Site web:</span>
+                    <a href={selectedCompany.website} target="_blank" rel="noopener noreferrer" 
+                       className="text-blue-600 hover:text-blue-800 ml-2 underline">
+                      {selectedCompany.website}
+                    </a>
+                  </p>
+                </div>
+              )}
+              
+              <div className="mt-6 pt-6 border-t border-gray-200">
+                <div className="flex justify-between items-center text-xs text-gray-500">
+                  <p>Dernière mise à jour: {new Date(selectedCompany.last_updated).toLocaleString('fr-FR')}</p>
+                  <p>Source: {selectedCompany.data_source || "D&B API"}</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Cached Companies */}
+        {activeTab === "cached" && (
+          <div className="bg-white rounded-lg shadow">
+            <div className="px-6 py-4 border-b border-gray-200">
+              <h3 className="text-lg font-medium text-gray-900">
+                Entreprises consultées récemment
+              </h3>
+            </div>
+            {cachedCompanies.length === 0 ? (
+              <div className="px-6 py-8 text-center text-gray-500">
+                Aucune entreprise consultée récemment
+              </div>
+            ) : (
+              <div className="divide-y divide-gray-200">
+                {cachedCompanies.map((company, index) => (
+                  <div key={index} className="px-6 py-4 hover:bg-gray-50 cursor-pointer"
+                       onClick={() => handleSelectCompany(company)}>
+                    <div className="flex justify-between items-start">
+                      <div className="flex-1">
+                        <h4 className="text-sm font-medium text-gray-900">
+                          {company.company_name}
+                        </h4>
+                        <p className="text-sm text-gray-500 mt-1">
+                          DUNS: {company.duns}
+                        </p>
+                        <p className="text-sm text-gray-500">
+                          Consulté le: {new Date(company.last_updated).toLocaleDateString('fr-FR')}
+                        </p>
+                        {company.search_criteria && (
+                          <p className="text-xs text-blue-600 mt-1">
+                            Critères: {getSearchCriteriaText(company.search_criteria)}
+                          </p>
+                        )}
+                      </div>
+                      <button className="ml-4 px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-xs hover:bg-blue-200 transition-colors">
+                        Voir détails
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+export default App;
